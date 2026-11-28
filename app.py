@@ -1,7 +1,9 @@
 import hmac
+from contextlib import asynccontextmanager
 import logging
 import os
 import sqlite3
+from urllib.parse import quote
 from datetime import UTC, datetime
 from typing import Optional
 
@@ -18,13 +20,26 @@ load_dotenv()
 logger = logging.getLogger("google_reviews_ai_bot")
 logging.basicConfig(level=logging.INFO)
 
+def validate_required_secrets():
+    if not os.getenv("API_SECRET", "").strip():
+        raise RuntimeError("API_SECRET is required; refusing to start unauthenticated admin endpoints")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    validate_required_secrets()
+    yield
+
+
 app = FastAPI(
     title="Google Maps Reviews AI Bot",
-    description="Sincroniza reseñas de Google Business Profile, genera respuestas con OpenAI en el idioma del cliente y las publica vía API oficial.",
+    description="Sincroniza reseñas de Google Business Profile, genera borradores con OpenAI y publica solo respuestas aprobadas.",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 GBP_SCOPE = "https://www.googleapis.com/auth/business.manage"
+
 
 
 def get_settings() -> dict:
@@ -37,6 +52,7 @@ def get_settings() -> dict:
         "location_id": os.getenv("GOOGLE_BUSINESS_LOCATION_ID", ""),
         "business_name": os.getenv("BUSINESS_NAME", "Nuestro Negocio"),
         "database_path": os.getenv("DATABASE_PATH", "reviews.db"),
+        "auto_publish": os.getenv("AUTO_PUBLISH_REPLIES", "false").strip().lower() == "true",
     }
 
 
@@ -60,6 +76,19 @@ def init_db(db_path: str) -> None:
                 rating INTEGER NOT NULL,
                 reply_text TEXT NOT NULL,
                 replied_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS review_drafts (
+                review_id TEXT PRIMARY KEY,
+                reviewer_name TEXT NOT NULL,
+                rating INTEGER NOT NULL,
+                reply_text TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                published_at TEXT
             )
             """
         )
@@ -141,16 +170,31 @@ def fetch_google_reviews(settings: dict) -> list[dict]:
         f"https://mybusiness.googleapis.com/v4/accounts/{settings['account_id']}"
         f"/locations/{settings['location_id']}/reviews"
     )
-    resp = httpx.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=15.0)
-    resp.raise_for_status()
-    return resp.json().get("reviews", [])
+    headers = {"Authorization": f"Bearer {token}"}
+    reviews = []
+    page_token = None
+    seen_tokens = set()
+    while True:
+        params = {"pageSize": 50}
+        if page_token:
+            params["pageToken"] = page_token
+        resp = httpx.get(url, headers=headers, params=params, timeout=15.0)
+        resp.raise_for_status()
+        data = resp.json()
+        reviews.extend(data.get("reviews", []))
+        next_token = data.get("nextPageToken")
+        if not next_token or next_token in seen_tokens:
+            break
+        seen_tokens.add(next_token)
+        page_token = next_token
+    return reviews
 
 
 def publish_google_reply(review_id: str, reply_text: str, settings: dict) -> dict:
     token = get_google_access_token(settings)
     url = (
         f"https://mybusiness.googleapis.com/v4/accounts/{settings['account_id']}"
-        f"/locations/{settings['location_id']}/reviews/{review_id}/reply"
+        f"/locations/{settings['location_id']}/reviews/{quote(review_id, safe='')}/reply"
     )
     resp = httpx.put(
         url,
@@ -162,29 +206,100 @@ def publish_google_reply(review_id: str, reply_text: str, settings: dict) -> dic
     return resp.json()
 
 
+def is_draft_pending(db_path: str, review_id: str) -> bool:
+    init_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT 1 FROM review_drafts WHERE review_id=? AND status='pending'", (review_id,)
+        ).fetchone()
+    return row is not None
+
+
+def save_review_draft(
+    db_path: str, review_id: str, reviewer: str, rating: int, reply_text: str
+) -> None:
+    init_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO review_drafts "
+            "(review_id, reviewer_name, rating, reply_text, status, created_at) "
+            "VALUES (?, ?, ?, ?, 'pending', ?)",
+            (review_id, reviewer, rating, reply_text, datetime.now(UTC).isoformat()),
+        )
+        conn.commit()
+
+
+def publish_review_draft(review_id: str, settings: dict) -> dict:
+    init_db(settings["database_path"])
+    with sqlite3.connect(settings["database_path"]) as conn:
+        row = conn.execute(
+            "SELECT reviewer_name, rating, reply_text, status FROM review_drafts WHERE review_id=?",
+            (review_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Review draft not found")
+    reviewer, rating, reply_text, status = row
+    if status == "published":
+        return {"review_id": review_id, "status": "already_published"}
+    publish_google_reply(review_id, reply_text, settings)
+    mark_review_replied(settings["database_path"], review_id, reviewer, rating, reply_text)
+    with sqlite3.connect(settings["database_path"]) as conn:
+        conn.execute(
+            "UPDATE review_drafts SET status='published', published_at=? WHERE review_id=?",
+            (datetime.now(UTC).isoformat(), review_id),
+        )
+        conn.commit()
+    return {"review_id": review_id, "status": "published", "reply": reply_text}
+
+
 def sync_and_reply_all(settings: dict) -> dict:
     reviews = fetch_google_reviews(settings)
-    replied = []
+    drafted = []
+    published = []
     skipped = 0
 
     for item in reviews:
         review_id = item.get("reviewId") or item.get("name", "").split("/")[-1]
-        if not review_id or item.get("reviewReply") or is_review_replied(settings["database_path"], review_id):
+        if (
+            not review_id
+            or item.get("reviewReply")
+            or is_review_replied(settings["database_path"], review_id)
+        ):
             skipped += 1
             continue
 
         reviewer = item.get("reviewer", {}).get("displayName", "Cliente")
-        rating = STAR_MAP.get(item.get("starRating", "FIVE"), 5)
+        rating = STAR_MAP.get(item.get("starRating", ""), 0)
+        if is_draft_pending(settings["database_path"], review_id):
+            skipped += 1
+            continue
         comment = item.get("comment", "")
-
         reply_text = generate_review_reply(
             settings["business_name"], reviewer, rating, comment, settings
         )
-        publish_google_reply(review_id, reply_text, settings)
-        mark_review_replied(settings["database_path"], review_id, reviewer, rating, reply_text)
-        replied.append({"review_id": review_id, "reviewer": reviewer, "rating": rating, "reply": reply_text})
+        save_review_draft(settings["database_path"], review_id, reviewer, rating, reply_text)
+        if settings["auto_publish"]:
+            result = publish_review_draft(review_id, settings)
+            published.append(result)
+        else:
+            drafted.append({"review_id": review_id, "reviewer": reviewer, "rating": rating, "reply": reply_text})
 
-    return {"replied_count": len(replied), "skipped_count": skipped, "replied": replied}
+    return {
+        "drafted_count": len(drafted),
+        "published_count": len(published),
+        "replied_count": len(published),
+        "skipped_count": skipped,
+        "drafts": drafted,
+        "published": published,
+    }
+
+
+def require_api_secret(provided: Optional[str], settings: dict) -> None:
+    expected = settings["api_secret"]
+    if not expected:
+        raise HTTPException(status_code=500, detail="API_SECRET is not configured")
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=403, detail="Invalid API secret")
 
 
 @app.get("/health")
@@ -193,9 +308,13 @@ def health():
 
 
 @app.post("/reviews/draft")
-def draft_reply(review: ReviewDraftRequest):
+def draft_reply(
+    review: ReviewDraftRequest,
+    x_api_secret: Optional[str] = Header(None, alias="X-Api-Secret"),
+):
     """Genera el borrador de respuesta con IA para una reseña puntual."""
     settings = get_settings()
+    require_api_secret(x_api_secret, settings)
     reply_text = generate_review_reply(
         review.business_name, review.reviewer_name, review.rating, review.comment, settings
     )
@@ -211,7 +330,16 @@ def draft_reply(review: ReviewDraftRequest):
 def sync_reviews(x_api_secret: Optional[str] = Header(None, alias="X-Api-Secret")):
     """Obtiene reseñas sin responder de Google Business Profile, genera respuesta y la publica."""
     settings = get_settings()
-    if settings["api_secret"]:
-        if not x_api_secret or not hmac.compare_digest(x_api_secret, settings["api_secret"]):
-            raise HTTPException(status_code=403, detail="Invalid API secret")
+    require_api_secret(x_api_secret, settings)
     return sync_and_reply_all(settings)
+
+
+@app.post("/reviews/{review_id}/publish")
+def publish_draft(
+    review_id: str,
+    x_api_secret: Optional[str] = Header(None, alias="X-Api-Secret"),
+):
+    """Publica un borrador después de aprobación explícita."""
+    settings = get_settings()
+    require_api_secret(x_api_secret, settings)
+    return publish_review_draft(review_id, settings)
