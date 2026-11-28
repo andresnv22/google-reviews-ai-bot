@@ -1,11 +1,13 @@
 # Google Maps Reviews AI Bot
 
-Bot en Python (FastAPI) integrado con **Google Business Profile API** y **OpenAI** para obtener reseñas nuevas, generar respuestas personalizadas en el idioma del cliente y publicarlas automáticamente evitando duplicados con SQLite.
+Bot en Python (FastAPI) integrado con Google Business Profile API y OpenAI para generar borradores de respuesta y publicarlos tras aprobación, con deduplicación en SQLite.
 
 ## Endpoints
-- `POST /reviews/sync-and-reply`: consulta reseñas sin respuesta en Google Business Profile, genera respuesta con OpenAI y la publica con `PUT .../reply` (protegido por `X-Api-Secret`).
-- `POST /reviews/draft`: genera únicamente el texto sugerido para una reseña enviada en el body.
+- POST /reviews/sync-and-reply: consulta todas las páginas de reseñas y crea borradores; requiere X-Api-Secret.
+- POST /reviews/draft: genera un borrador privado; requiere X-Api-Secret.
 
+- POST /reviews/{review_id}/publish: publica un borrador aprobado; requiere X-Api-Secret.
+- La publicación automática está desactivada; AUTO_PUBLISH_REPLIES=true la habilita.
 ## Instalación y uso
 ```bash
 uv sync
@@ -18,3 +20,8 @@ uv run uvicorn app:app --reload --port 8002
 ```bash
 uv run pytest
 ```
+
+## Seguridad y aprobación
+
+API_SECRET es obligatorio para sincronizar reseñas y publicar borradores. La sincronización crea borradores y no publica respuestas por defecto. Publica una respuesta aprobada con POST /reviews/{review_id}/publish y el encabezado X-Api-Secret. AUTO_PUBLISH_REPLIES=true activa expresamente la publicación automática.
+
