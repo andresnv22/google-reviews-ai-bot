@@ -141,9 +141,26 @@ def fetch_google_reviews(settings: dict) -> list[dict]:
         f"https://mybusiness.googleapis.com/v4/accounts/{settings['account_id']}"
         f"/locations/{settings['location_id']}/reviews"
     )
-    resp = httpx.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=15.0)
-    resp.raise_for_status()
-    return resp.json().get("reviews", [])
+    reviews = []
+    seen_ids, seen_tokens = set(), set()
+    params = {}
+    while True:
+        resp = httpx.get(url, params=params, headers={"Authorization": f"Bearer {token}"}, timeout=15.0)
+        resp.raise_for_status()
+        page = resp.json()
+        for review in page.get("reviews", []):
+            key = review.get("reviewId") or review.get("name", "").split("/")[-1]
+            if key and key in seen_ids:
+                continue
+            seen_ids.add(key)
+            reviews.append(review)
+        cursor = page.get("nextPageToken")
+        if not cursor:
+            return reviews
+        if cursor in seen_tokens:
+            raise HTTPException(status_code=502, detail="Repeated Google reviews page token")
+        seen_tokens.add(cursor)
+        params = {"pageToken": cursor}
 
 
 def publish_google_reply(review_id: str, reply_text: str, settings: dict) -> dict:

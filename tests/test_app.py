@@ -65,3 +65,22 @@ def test_sync_and_reply_skips_already_replied(tmp_path, monkeypatch):
     assert r2.json()["replied_count"] == 0
     assert r2.json()["skipped_count"] == 2
     mock_put.assert_called_once()
+
+
+def test_reads_all_review_pages_once():
+    pages = [{"reviews":[{"reviewId":"1"}],"nextPageToken":"page2"},
+             {"reviews":[{"reviewId":"1"},{"reviewId":"2"}]}]
+    with patch("app.get_google_access_token",return_value="mock"),patch("app.httpx.get") as get:
+        get.side_effect = [MagicMock(json=lambda p=p:p) for p in pages]
+        rows = reviews_app.fetch_google_reviews(dict(account_id="demo",location_id="test"))
+        assert [row["reviewId"] for row in rows] == ["1","2"]
+        assert get.call_args.kwargs["params"]["pageToken"] == "page2"
+
+
+def test_repeated_page_token_is_reported():
+    import pytest
+    with patch("app.get_google_access_token", return_value="demo"), patch("app.httpx.get") as get:
+        get.return_value.json.return_value = {"nextPageToken": "same"}
+        with pytest.raises(reviews_app.HTTPException, match="Repeated"):
+            reviews_app.fetch_google_reviews(dict(account_id="demo", location_id="test"))
+        assert get.call_count == 2
